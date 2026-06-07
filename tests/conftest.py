@@ -10,6 +10,7 @@ from typing import Any
 import grid2op
 import pytest
 from grid2op.Environment import Environment
+from lightsim2grid import LightSimBackend
 
 from src.scenarios import SCENARIOS, Scenario, make_scenario
 
@@ -28,7 +29,7 @@ def _fixture_for(name: str) -> Any:
 
 @pytest.fixture(scope="session")
 def env() -> Environment:
-    return grid2op.make("l2rpn_case14_sandbox")
+    return grid2op.make("l2rpn_case14_sandbox", backend=LightSimBackend())
 
 
 default_scenario = _fixture_for("default")

@@ -8,6 +8,7 @@ import matplotlib
 from grid2op.Environment import Environment
 from grid2op.Observation import BaseObservation
 from grid2op.PlotGrid import PlotMatplot
+from lightsim2grid import LightSimBackend
 
 from src.scenarios import SCENARIOS
 
@@ -38,7 +39,7 @@ def _apply_actions(env: Environment, action_dicts: list[dict]) -> tuple[BaseObse
 
 
 def main() -> None:
-    env = grid2op.make("l2rpn_case14_sandbox")
+    env = grid2op.make("l2rpn_case14_sandbox", backend=LightSimBackend())
 
     OUTPUT_DIR.mkdir(exist_ok=True)
     for sc in SCENARIOS:

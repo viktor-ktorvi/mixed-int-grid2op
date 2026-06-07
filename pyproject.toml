@@ -7,9 +7,12 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "grid2op>=1.12.4",
+    "lightsim2grid>=0.13.1",
     "matplotlib>=3.10.9",
     "mypy>=1.20.0",
     "pre-commit>=4.5.1",
+    "pyomo>=6.10.1",
+    "pyscipopt>=6.2.1",
     "pytest>=9.0.2",
     "sympy>=1.14.0",
 ]

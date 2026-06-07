@@ -7,6 +7,22 @@ import numpy as np
 from grid2op.Environment import Environment
 
 
+def pandapower_net(env: Environment) -> Any:
+    """Return the underlying pandapower network, regardless of backend.
+
+    PandaPowerBackend exposes it directly as `_grid`; LightSimBackend keeps
+    a pandapower backend around (used to load/initialise the grid) at
+    `_init_pp_backend._grid`. Either way the *static* structural data we need
+    (admittances, nominal voltages, slack flags, shunt ratings, …) is
+    identical — only `res_*` result tables would differ, and we don't rely
+    on those (LightSimBackend doesn't keep them live).
+    """
+    backend = env.backend
+    if hasattr(backend, "_init_pp_backend"):
+        return backend._init_pp_backend._grid
+    return backend._grid
+
+
 @dataclass
 class TopologyScenario:
     """Descriptor for one grid topology configuration."""
@@ -33,6 +49,19 @@ class Scenario:
     ppc_branch: np.ndarray  # net._ppc['branch'] snapshot (columns 2–9 needed)
     vn_kv_by_sub: np.ndarray  # nominal kV indexed by substation id (busbar-2 same)
     sn_mva: float
+    gen_p: np.ndarray  # MW – generator active power setpoint
+    gen_q: np.ndarray  # Mvar – generator reactive power (observed)
+    gen_v: np.ndarray  # kV – generator voltage setpoint
+    gen_slack: np.ndarray  # bool – True for the slack generator(s)
+    load_p: np.ndarray  # MW
+    load_q: np.ndarray  # Mvar
+    shunt_subs: np.ndarray  # substation id of each shunt (always busbar 1 — not actionable)
+    # Rated injection at nominal bus voltage (step count folded in); a shunt's
+    # actual injection scales with the square of its per-unit bus voltage:
+    #   S_actual = S_rated * V_pu**2  (so the MINLP can express it exactly,
+    #   as a function of the free voltage variable, rather than a snapshot).
+    shunt_p_rated: np.ndarray  # MW
+    shunt_q_rated: np.ndarray  # Mvar
 
 
 def make_scenario(env: Environment, action_dicts: list[dict] | None = None) -> Scenario:
@@ -48,7 +77,10 @@ def make_scenario(env: Environment, action_dicts: list[dict] | None = None) -> S
         exceptions = info.get("exception", [])
         assert not done, f"Topology action caused game over: {info}"
         assert not exceptions, f"Illegal topology action: {exceptions}"
-    net: Any = env.backend._grid
+    net = pandapower_net(env)
+    shunt_subs = net.shunt["bus"].values.astype(int).copy()
+    assert np.all(shunt_subs < env.n_sub), "shunts expected on busbar 1 (not actionable)"
+    shunt_step = net.shunt["step"].values.astype(float)
     return Scenario(
         p_or=obs.p_or.copy(),
         q_or=obs.q_or.copy(),
@@ -62,6 +94,15 @@ def make_scenario(env: Environment, action_dicts: list[dict] | None = None) -> S
         ppc_branch=net._ppc["branch"].copy(),
         vn_kv_by_sub=net.bus.vn_kv.values[: env.n_sub].copy(),
         sn_mva=net.sn_mva,
+        gen_p=obs.gen_p.copy(),
+        gen_q=obs.gen_q.copy(),
+        gen_v=obs.gen_v.copy(),
+        gen_slack=net.gen["slack"].values.copy(),
+        load_p=obs.load_p.copy(),
+        load_q=obs.load_q.copy(),
+        shunt_subs=shunt_subs,
+        shunt_p_rated=(net.shunt["p_mw"].values * shunt_step).copy(),
+        shunt_q_rated=(net.shunt["q_mvar"].values * shunt_step).copy(),
     )
 
 
