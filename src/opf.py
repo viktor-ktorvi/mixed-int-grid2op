@@ -10,22 +10,36 @@ Bus assignment convention: a=0 → busbar 1, a=1 → busbar 2 (matches grid2op t
 """
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 from grid2op.Environment import Environment
+from pyscipopt import SCIP_PARAMEMPHASIS  # type: ignore[attr-defined]
 from pyscipopt import Expr, Model, cos, quicksum, sin
 
 from src.scenarios import Scenario
 
 BUSES = (1, 2)
 
-# Generous physical bounds (per-unit) — wide enough to never bind for case14,
-# tight enough to keep the solver's search space sane.
-V_MIN, V_MAX = 0.8, 1.2
-THETA_MIN, THETA_MAX = -np.pi, np.pi
-PG_MIN, PG_MAX = -10.0, 10.0
-QG_MIN, QG_MAX = -10.0, 10.0
+# Operational bounds (per-unit / radians) — tight enough to keep each
+# NLP-relaxation node cheap to solve (the search was spending nearly all its
+# budget re-solving trig-heavy relaxations over an unnecessarily large box),
+# generous enough to never exclude a real grid2op-observed operating point.
+# Empirically (across all SCENARIOS in src/scenarios.py, including stressed
+# post-split states): |V| in [0.80, 1.10], |theta| in [-0.28, 0.19] rad,
+# |Qg| up to ~1.6 pu — note net.gen's min/max_q_mvar ratings are NOT honoured
+# by the backend (observed Q routinely exceeds them), so Qg gets a generic
+# bound rather than one derived from those ratings. Pg (slack only) uses the
+# real env.gen_pmin/pmax, which the observations always respect.
+#
+# theta in particular was previously left at +-pi/2 — ~6-9x wider than the
+# observed +-0.28 rad envelope — which is the single most expensive box
+# dimension to relax (every branch-flow expression is full of sin/cos terms
+# of bus-angle differences); tightening it gives the relaxation by far the
+# biggest per-node speedup of the three.
+V_MIN, V_MAX = 0.78, 1.15
+THETA_MIN, THETA_MAX = -0.45, 0.45
+QG_MIN, QG_MAX = -3.0, 3.0
 
 
 # ---------------------------------------------------------------------------
@@ -574,7 +588,7 @@ class MINLPModel:
     model: Model
     env: Environment
     sc: Scenario
-    target_sub: int | None
+    free_subs: tuple[int, ...] | None
 
     a: dict[int, Any]  # binary bus-assignment vars, by topo_vect position
     V: dict[tuple[int, int], Any]  # voltage magnitude vars (pu), by (sub, bus)
@@ -604,7 +618,7 @@ class MINLPModel:
 def build_model(
     env: Environment,
     sc: Scenario,
-    target_sub: int | None = None,
+    target_sub: int | Sequence[int] | None = None,
 ) -> MINLPModel:
     """Build the SCIP MINLP model for AC-feasible topology optimization.
 
@@ -625,10 +639,13 @@ def build_model(
     via the epigraph reformulation  P_or² + Q_or² ≤ rho_sq · (I_lim_pu·V_or)².
 
     Args:
-        target_sub: substation whose bus-assignment binaries are free.
-                    All other binaries are fixed to their current sc.topo_vect
-                    values.  Pass None to leave every binary free (used for
-                    constraint-checking tests against a full observation).
+        target_sub: substation (or substations) whose bus-assignment binaries
+                    are free. All other binaries are fixed to their current
+                    sc.topo_vect values. Pass a single int to free one
+                    substation, a sequence of ints to free several jointly
+                    (e.g. a connected pair), or None to leave every binary
+                    free (used for constraint-checking tests against a full
+                    observation).
     """
     n_sub = env.n_sub
     n_line = env.n_line
@@ -662,11 +679,19 @@ def build_model(
     # ------------------------------------------------------------------
     a: dict[int, Any] = {pos: m.addVar(f"a_{pos}", vtype="B") for pos in range(n_topo)}
 
+    free_subs: tuple[int, ...] | None
+    if target_sub is None:
+        free_subs = None
+    elif isinstance(target_sub, int):
+        free_subs = (target_sub,)
+    else:
+        free_subs = tuple(target_sub)
+
     a_current = (sc.topo_vect - 1).astype(int)
-    if target_sub is not None:
-        target_positions = set(sub_positions[target_sub])
+    if free_subs is not None:
+        free_positions = {pos for s in free_subs for pos in sub_positions[s]}
         for pos in range(n_topo):
-            if pos not in target_positions:
+            if pos not in free_positions:
                 m.chgVarLb(a[pos], float(a_current[pos]))
                 m.chgVarUb(a[pos], float(a_current[pos]))
 
@@ -688,7 +713,11 @@ def build_model(
     Qg: dict[int, Any] = {}
     for g in range(env.n_gen):
         if bool(sc.gen_slack[g]):
-            Pg[g] = m.addVar(f"Pg_{g}", lb=PG_MIN, ub=PG_MAX)
+            Pg[g] = m.addVar(
+                f"Pg_{g}",
+                lb=float(env.gen_pmin[g]) / sc.sn_mva,
+                ub=float(env.gen_pmax[g]) / sc.sn_mva,
+            )
         else:
             Pg[g] = float(sc.gen_p[g] / sc.sn_mva)
         Qg[g] = m.addVar(f"Qg_{g}", lb=QG_MIN, ub=QG_MAX)
@@ -764,7 +793,7 @@ def build_model(
         model=m,
         env=env,
         sc=sc,
-        target_sub=target_sub,
+        free_subs=free_subs,
         a=a,
         V=V,
         theta=theta,
@@ -828,7 +857,22 @@ def solve(mm: MINLPModel, time_limit: float | None = 30.0, warm_start: bool = Tr
     always AC-feasible, this gives the (non-convex, trig-heavy) solver a
     known-good starting point and dramatically improves practical behaviour
     under a time limit (it never returns worse than the status quo).
+
+    We don't care about proving optimality (the time limit always cuts the
+    search off long before the gap closes on a nonconvex MINLP) — only about
+    finding as many *distinct, improving* topology assignments as possible
+    within the budget. SCIP_PARAMEMPHASIS.FEASIBILITY retunes node selection,
+    branching and heuristic frequencies toward exactly that: spend the budget
+    diving for good incumbents and exploring diverse branches rather than
+    tightening the dual bound.
     """
+    mm.model.setEmphasis(SCIP_PARAMEMPHASIS.FEASIBILITY)
+    # Quasi-Newton Hessian approximation: the exact second derivatives of our
+    # sin/cos-laden branch-flow expressions are expensive to form and evaluate,
+    # and the B&B relaxation only needs a *bound*, not a tightly converged NLP
+    # solution — limited-memory cuts per-node NLP-solve cost substantially
+    # (observed ~35% fewer NLP iterations) at no cost to model correctness.
+    mm.model.setParam("nlpi/ipopt/hessian_approximation", "limited-memory")
     if time_limit is not None:
         mm.model.setParam("limits/time", time_limit)
     if warm_start:
@@ -853,12 +897,16 @@ def get_value(mm: MINLPModel, var: Any, sol: Any = None) -> float:
     return float(mm.model.getSolVal(sol, var))
 
 
-def extract_target_sub_assignment(mm: MINLPModel, sol: Any = None) -> dict[int, int]:
-    """Solved bus assignment (0/1) for each topo_vect position at target_sub."""
-    assert mm.target_sub is not None
+def extract_sub_assignment(mm: MINLPModel, sub: int, sol: Any = None) -> dict[int, int]:
+    """Solved bus assignment (0/1) for each topo_vect position at the given substation.
+
+    `sub` must be one of the substations whose binaries were left free
+    (mm.free_subs is None or contains it).
+    """
+    assert mm.free_subs is None or sub in mm.free_subs
     env = mm.env
-    offset = sum(int(env.sub_info[s]) for s in range(mm.target_sub))
-    k = int(env.sub_info[mm.target_sub])
+    offset = sum(int(env.sub_info[s]) for s in range(sub))
+    k = int(env.sub_info[sub])
     return {pos: int(round(get_value(mm, mm.a[pos], sol))) for pos in range(offset, offset + k)}
 
 

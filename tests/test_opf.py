@@ -198,7 +198,7 @@ def test_sub1_sub8_split(sub1_sub8_split_scenario: Scenario, env: Environment) -
 
 
 def test_solve_recovers_current_topology_as_feasible(default_scenario: Scenario, env: Environment) -> None:
-    from src.opf import extract_target_sub_assignment, solve
+    from src.opf import extract_sub_assignment, solve
 
     target_sub = 1
     mm = build_model(env, default_scenario, target_sub=target_sub)
@@ -214,7 +214,7 @@ def test_solve_recovers_current_topology_as_feasible(default_scenario: Scenario,
     # *worse* than the status quo for the substation it's allowed to change.
     assert predicted_rho.max() <= observed_rho.max() + RHO_TOL
 
-    assignment = extract_target_sub_assignment(mm)
+    assignment = extract_sub_assignment(mm, target_sub)
     assert set(assignment.keys()) == {
         int(p)
         for p in range(
